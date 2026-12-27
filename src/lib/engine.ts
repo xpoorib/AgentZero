@@ -9,6 +9,8 @@ import {
 import { adapterForKind, collectAgentFiles } from "./agents";
 import { computeScore, type QualityCheck, type TestOutcome } from "./scoring";
 import { assertCompetitionTransition } from "./validation";
+import { betaAllowsLocalRunner } from "./beta";
+import { logError, logInfo, logWarn } from "./log";
 
 const running = new Set<string>();
 
@@ -38,12 +40,25 @@ async function setCompetitionStatus(id: string, to: string) {
   });
 }
 
-const MAX_CONCURRENT_COMPETITIONS = 2;
+/** Configurable execution limits (env, clamped): per-process concurrency and job lease. */
+export function maxConcurrentCompetitions(env: Record<string, string | undefined> = process.env): number {
+  const n = Number(env.AGENTZERO_MAX_CONCURRENT_COMPETITIONS);
+  return Number.isFinite(n) && n > 0 ? Math.min(16, Math.max(1, Math.floor(n))) : 2;
+}
+export function jobLeaseMs(env: Record<string, string | undefined> = process.env): number {
+  const n = Number(env.AGENTZERO_JOB_LEASE_MS);
+  return Number.isFinite(n) && n > 0 ? Math.min(2 * 60 * 60_000, Math.max(60_000, Math.floor(n))) : 20 * 60_000;
+}
 export const JOB_LEASE_MS = 20 * 60_000;
 
 export async function processQueue(): Promise<void> {
-  await recoverAbandonedJobs().catch((e) => console.error("[agentzero] job recovery failed:", e));
-  if (running.size >= MAX_CONCURRENT_COMPETITIONS) return;
+  const recovery = await recoverAbandonedJobs().catch((e) => {
+    logError("jobs.recovery_failed", { error: e });
+    return { recovered: 0 };
+  });
+  if (recovery.recovered > 0) logWarn("jobs.recovered_abandoned", { count: recovery.recovered });
+  const maxConcurrent = maxConcurrentCompetitions();
+  if (running.size >= maxConcurrent) return;
   const queued = await prisma.competition.findMany({
     where: { status: "QUEUED" },
     orderBy: { createdAt: "asc" },
@@ -51,16 +66,50 @@ export async function processQueue(): Promise<void> {
   });
   for (const comp of queued) {
     if (running.has(comp.id)) continue;
-    if (running.size >= MAX_CONCURRENT_COMPETITIONS) break;
+    if (running.size >= maxConcurrent) break;
     running.add(comp.id);
+    logInfo("competition.started", { competitionId: comp.id });
     // Fire-and-forget per competition; the caller (API) returns immediately.
     processCompetition(comp.id)
       .catch(async (err) => {
-        console.error("[agentzero] competition failed:", err);
+        logError("competition.failed", { competitionId: comp.id, error: err });
         await prisma.competition.update({ where: { id: comp.id }, data: { status: "FAILED", error: String(err?.message || err).slice(0, 2000) } }).catch(() => undefined);
       })
       .finally(() => running.delete(comp.id));
   }
+}
+
+/**
+ * Operational queue visibility for readiness/admin endpoints: per-process
+ * concurrency, competition/job counts by status, expired-lease count.
+ * Aggregate numbers only — no ids, names, or infrastructure details.
+ */
+export async function getQueueStatus(now: Date = new Date()) {
+  const lease = jobLeaseMs();
+  const staleBefore = new Date(now.getTime() - lease);
+  const [jobGroups, compGroups, expiredLeases] = await Promise.all([
+    prisma.executionJob.groupBy({ by: ["status"], _count: { _all: true } }),
+    prisma.competition.groupBy({ by: ["status"], _count: { _all: true } }),
+    prisma.executionJob.count({ where: { status: "RUNNING", lockedAt: { lt: staleBefore } } }),
+  ]);
+  const jobs: Record<string, number> = {};
+  for (const g of jobGroups) jobs[g.status] = g._count._all;
+  const competitions: Record<string, number> = {};
+  for (const g of compGroups) competitions[g.status] = g._count._all;
+  const maxConcurrent = maxConcurrentCompetitions();
+  return {
+    perProcess: {
+      runningCompetitions: running.size,
+      maxConcurrentCompetitions: maxConcurrent,
+      accepting: running.size < maxConcurrent,
+    },
+    competitions,
+    jobs,
+    expiredLeases,
+    failedJobs: jobs.FAILED ?? 0,
+    leaseMs: lease,
+    timestamp: now.toISOString(),
+  };
 }
 
 function qualityChecks(
@@ -122,7 +171,7 @@ async function credentialFor(agentId: string): Promise<string | null> {
  * through the normal state machine. Safe to run concurrently from multiple
  * instances: updates are status-guarded.
  */
-export async function recoverAbandonedJobs(now: Date = new Date(), leaseMs: number = JOB_LEASE_MS): Promise<{ recovered: number }> {
+export async function recoverAbandonedJobs(now: Date = new Date(), leaseMs: number = jobLeaseMs()): Promise<{ recovered: number }> {
   const staleBefore = new Date(now.getTime() - leaseMs);
   const stale = await prisma.executionJob.findMany({
     where: { status: "RUNNING", lockedAt: { lt: staleBefore } },
@@ -195,6 +244,12 @@ export async function processCompetition(competitionId: string): Promise<void> {
   if (competition.status !== "QUEUED") return;
 
   const runner: RunnerMode = await resolveRunnerMode();
+  // Beta backstop (the start route also refuses early): never execute on the
+  // host-privilege local runner in beta mode unless explicitly opted in.
+  if (runner === "local" && !betaAllowsLocalRunner()) {
+    logWarn("beta.local_runner_blocked", { competitionId });
+    throw new Error("Local runner disabled in beta mode (BETA_MODE=true): untrusted workloads require RUNNER_MODE=docker. Set BETA_ALLOW_LOCAL_RUNNER=true only for trusted-only workloads.");
+  }
   // Atomic claim QUEUED → PREPARING prevents duplicate execution if the
   // queue processor is invoked twice concurrently.
   const claim = await prisma.competition.updateMany({

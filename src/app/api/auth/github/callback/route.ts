@@ -3,6 +3,7 @@ import { prisma } from "@/lib/db";
 import { encryptSecret, signSession } from "@/lib/crypto";
 import { SESSION_COOKIE } from "@/lib/auth";
 import { audit } from "@/lib/http";
+import { registrationOpen } from "@/lib/beta";
 
 export async function GET(req: Request) {
   const url = new URL(req.url);
@@ -29,6 +30,7 @@ export async function GET(req: Request) {
     const me: any = await meRes.json();
     if (!me.id) throw new Error("could not load GitHub user");
     let user = await prisma.user.findFirst({ where: { OR: [{ githubId: String(me.id) }, { email: me.email || "__none__" }] } });
+    if (!user && !registrationOpen()) return NextResponse.redirect(`${base}/login?error=registration-closed`);
     if (!user) {
       user = await prisma.user.create({ data: { email: me.email || `gh-${me.id}@agentzero.local`, name: me.name || me.login, githubId: String(me.id), githubLogin: me.login, githubTokenEncrypted: encryptSecret(token), emailVerifiedAt: me.email ? new Date() : null, profile: { create: { avatarUrl: me.avatar_url } } } });
     } else {

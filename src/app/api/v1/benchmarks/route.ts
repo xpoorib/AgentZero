@@ -3,6 +3,7 @@ import { getCurrentUser, requireUser, ApiError } from "@/lib/auth";
 import { audit, clientIp, errorResponse, json, paginationMeta, parsePagination } from "@/lib/http";
 import { parseBody, benchmarkSchema } from "@/lib/validation";
 import { resolveTemplateDir } from "@/lib/runner";
+import { canSubmitBenchmarks } from "@/lib/beta";
 import fs from "node:fs/promises";
 
 export async function GET(req: Request) {
@@ -29,6 +30,10 @@ export async function GET(req: Request) {
 export async function POST(req: Request) {
   try {
     const user = await getCurrentUser(); requireUser(user);
+    if (!canSubmitBenchmarks(user)) {
+      await audit(user.id, "beta.benchmark_create_denied", "User", user.id, { role: user.role }, clientIp(req));
+      throw new ApiError(403, "Benchmark submission is restricted in beta mode", "BETA_RESTRICTED");
+    }
     const body = parseBody(benchmarkSchema, await req.json().catch(() => ({})));
     // Validate the template directory exists (local templates) before accepting.
     {

@@ -20,6 +20,8 @@
     "db:studio": "prisma studio",
     "db:bootstrap": "node scripts/bootstrap-db.mjs",
     "benchmark:calculator": "node scripts/run-calculator-manual.mjs",
+    "verify:docker": "tsx scripts/verify-docker.ts",
+    "verify:postgres": "node scripts/verify-postgres.mjs",
     "postinstall": "prisma generate"
   },
   "dependencies": {

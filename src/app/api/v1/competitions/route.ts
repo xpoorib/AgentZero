@@ -3,6 +3,7 @@ import { getCurrentUser, requireUser, ApiError, assertCanAccessOwned } from "@/l
 import { audit, clientIp, errorResponse, json, paginationMeta, parsePagination } from "@/lib/http";
 import { parseBody, competitionSchema } from "@/lib/validation";
 import { emitEvent, processQueue } from "@/lib/engine";
+import { canCreateCompetitions } from "@/lib/beta";
 
 export async function GET(req: Request) {
   try {
@@ -26,6 +27,10 @@ export async function GET(req: Request) {
 export async function POST(req: Request) {
   try {
     const user = await getCurrentUser(); requireUser(user);
+    if (!canCreateCompetitions(user)) {
+      await audit(user.id, "beta.competition_create_denied", "User", user.id, { role: user.role }, clientIp(req));
+      throw new ApiError(403, "Competition creation is restricted in beta mode", "BETA_RESTRICTED");
+    }
     const body = parseBody(competitionSchema, await req.json().catch(() => ({})));
     const version = await prisma.benchmarkVersion.findUnique({ where: { id: body.benchmarkVersionId }, include: { benchmark: true } });
     if (!version) throw new ApiError(404, "Benchmark version not found");

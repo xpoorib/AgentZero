@@ -26,7 +26,7 @@ AgentZero executes untrusted code (agent patches and test suites). The design as
 
 - The in-memory rate limiter is per-instance; use a shared store (Redis) when scaling horizontally. Forwarded headers are trusted only when `TRUST_PROXY=true`.
 - **Job recovery (implemented, single-instance):** every participant run persists an `ExecutionJob` row with a 20-minute lease refreshed by phase heartbeats (`src/lib/engine.ts`). A recovery sweep finalizes expired leases: the participant is marked `INFRA_ERROR` (never a fabricated score), the job is failed with the reason recorded, and a competition with no live participants left is finalized as `FAILED`. Covered by an integration test against a throwaway database. **What this is not:** there is no Redis, no distributed lock, and no separate worker service — the queue still runs in-process with a per-process concurrency cap of 2 competitions. Horizontal scaling is therefore **unsupported** until that architecture lands; run one app instance per database for the queue to behave as tested. (Database-level atomic claims still prevent double-starts if two instances ever share a DB, but caps and recovery sweeps are per-process.)
-- **Docker mode is implemented but was NOT execution-verified in the final-gate environment** (no Docker daemon was available — Gate 1 recorded BLOCKED rather than falling back to local execution and pretending success). The exact container argv is built by a pure function (`buildDockerArgs` in `src/lib/runner.ts`) and unit-tested (operator-only image, `--network none`, `--cap-drop=ALL`, `no-new-privileges`, read-only rootfs, tmpfs bounds, clamped CPU/memory/pids, `--rm`). Unit tests prove the argv, **not** container-escape resistance or daemon behaviour. Operators must run `RUNNER_MODE=docker` end-to-end on their own host (sample + reference + no-op runs, resource-cap and cleanup checks) before trusting it with untrusted benchmarks. The daemon socket is deliberately not mounted in `docker-compose.yml` by default.
+- **Docker mode is implemented but was NOT execution-verified in the final-gate environment** (no Docker daemon was available — Gate 1 recorded BLOCKED rather than falling back to local execution and pretending success). The exact container argv is built by a pure function (`buildDockerArgs` in `src/lib/runner.ts`) and unit-tested (operator-only image, `--network none`, `--cap-drop=ALL`, `no-new-privileges`, read-only rootfs, tmpfs bounds, clamped CPU/memory/pids, `--rm`). Unit tests prove the argv, **not** container-escape resistance or daemon behaviour. Operators must run `RUNNER_MODE=docker` end-to-end on their own host (sample + reference + no-op runs, resource-cap and cleanup checks) before trusting it with untrusted benchmarks. A packaged verifier exists for this: `npm run verify:docker` exercises the real runner against real containers (startup, CPU/memory/PID cgroup limits, network isolation, read-only rootfs, dropped caps, no-new-privileges, workspace isolation, env scrubbing, cleanup, timeout, cancellation) and writes a JSON report; exit 0 = PASS, 1 = FAIL, 3 = BLOCKED (no daemon). The daemon socket is deliberately not mounted in `docker-compose.yml` by default.
 - Session tokens are stateless (7-day expiry); there is no per-session revocation list yet (password change/generation rotation is future work).
 - CSRF: state-changing browser requests rely on SameSite=Lax session cookies plus JSON content-type requirements; API-key clients are CSRF-immune by design.
 
@@ -47,6 +47,19 @@ What is actually verified, as opposed to merely present in the code:
 **Experimental / unsupported**
 - Horizontal scaling: in-process queue, per-process concurrency cap and recovery sweep. Redis-backed durable queue, distributed locks and separate workers are designed-for (persisted `ExecutionJob` leases) but **not implemented**.
 - The **local runner must never be used for public multi-tenancy** (see above) — it is a development/demo mode only.
+
+## Private beta mode (`BETA_MODE`)
+
+For a controlled private beta, set `BETA_MODE=true` (see `PRIVATE-BETA-CHECKLIST.md` for the full deployment procedure). In beta mode, on top of all controls above:
+
+- **Registration closed** (email/password and first-time GitHub OAuth) unless `BETA_ALLOW_REGISTRATION=true`; existing users unaffected.
+- **Competition creation** restricted to ADMINs and `BETA_ALLOWED_COMPETITION_CREATORS`; **benchmark submission** restricted to ADMINs and `BETA_ALLOWED_BENCHMARK_CREATORS`. Denials are audit-logged.
+- **Trusted agents only:** execution requires each agent's kind in `BETA_TRUSTED_AGENT_KINDS` (default: demo/manual kinds — no outbound calls, no shell) or its id in `BETA_TRUSTED_AGENT_IDS`. Enforced at competition start (403 `AGENT_NOT_TRUSTED`), with an engine backstop.
+- **Local runner disabled** for execution unless `BETA_ALLOW_LOCAL_RUNNER=true` (start route refuses with 403; engine refuses as defence-in-depth). Untrusted workloads require `RUNNER_MODE=docker` — and Docker must have passed `npm run verify:docker` on that host first.
+- **Auditing:** beta denials, competition/benchmark/agent/key actions, and auth events land in the audit log. Execution limits are operator-configurable (`AGENTZERO_MAX_CONCURRENT_COMPETITIONS`, `AGENTZERO_JOB_LEASE_MS`, clamped).
+- **Operations:** `GET /api/v1/health` (liveness + DB), `GET /api/v1/ready` (readiness + queue acceptance, aggregate counts only), `GET /api/v1/admin/status` (ADMIN-only: queue depth, failed jobs, expired leases, runner/beta posture). Structured JSON logs (`src/lib/log.ts`) redact secrets by key name.
+
+Beta mode only ever restricts; with `BETA_MODE` unset/false, behaviour is unchanged.
 
 ## Supported versions
 
