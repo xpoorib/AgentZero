@@ -1,0 +1,20 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+}
+html, body {
+  background: #0a0b0f;
+  color: #e6e9f0;
+  font-family: Inter, system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+::selection { background: rgba(79, 124, 255, .35); }
+a { color: inherit; }
+input, select, textarea { color-scheme: dark; }
+pre, code { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace; }
+
+/* thin scrollbars for panels */
+.scroll-thin::-webkit-scrollbar { width: 6px; height: 6px; }
+.scroll-thin::-webkit-scrollbar-thumb { background: #2a3040; border-radius: 3px; }
