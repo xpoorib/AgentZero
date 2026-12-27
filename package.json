@@ -2,7 +2,7 @@
   "name": "agentzero",
   "version": "0.1.1",
   "private": true,
-  "description": "AgentZero \u2014 open-source AI coding agent benchmarking platform. Prove what AI can actually build.",
+  "description": "AgentZero — open-source AI coding agent benchmarking platform. Prove what AI can actually build.",
   "license": "MIT",
   "scripts": {
     "dev": "next dev",
@@ -33,6 +33,7 @@
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "recharts": "^2.15.0",
+    "undici": "^8.14.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {

@@ -38,7 +38,12 @@ async function setCompetitionStatus(id: string, to: string) {
   });
 }
 
+const MAX_CONCURRENT_COMPETITIONS = 2;
+export const JOB_LEASE_MS = 20 * 60_000;
+
 export async function processQueue(): Promise<void> {
+  await recoverAbandonedJobs().catch((e) => console.error("[agentzero] job recovery failed:", e));
+  if (running.size >= MAX_CONCURRENT_COMPETITIONS) return;
   const queued = await prisma.competition.findMany({
     where: { status: "QUEUED" },
     orderBy: { createdAt: "asc" },
@@ -46,6 +51,7 @@ export async function processQueue(): Promise<void> {
   });
   for (const comp of queued) {
     if (running.has(comp.id)) continue;
+    if (running.size >= MAX_CONCURRENT_COMPETITIONS) break;
     running.add(comp.id);
     // Fire-and-forget per competition; the caller (API) returns immediately.
     processCompetition(comp.id)
@@ -106,6 +112,76 @@ async function credentialFor(agentId: string): Promise<string | null> {
   } catch {
     return null;
   }
+}
+
+/**
+ * Recover jobs whose lease expired (process crashed / was restarted mid-run).
+ * Idempotent: only RUNNING jobs with lockedAt older than JOB_LEASE_MS are
+ * touched, participants still in-flight are marked INFRA_ERROR (no fabricated
+ * scores), and competitions whose participants are all terminal are finalized
+ * through the normal state machine. Safe to run concurrently from multiple
+ * instances: updates are status-guarded.
+ */
+export async function recoverAbandonedJobs(now: Date = new Date(), leaseMs: number = JOB_LEASE_MS): Promise<{ recovered: number }> {
+  const staleBefore = new Date(now.getTime() - leaseMs);
+  const stale = await prisma.executionJob.findMany({
+    where: { status: "RUNNING", lockedAt: { lt: staleBefore } },
+    select: { id: true, competitionId: true, participantId: true },
+  });
+  const affectedCompetitions = new Set<string>();
+  for (const job of stale) {
+    const claimed = await prisma.executionJob.updateMany({
+      where: { id: job.id, status: "RUNNING" },
+      data: { status: "FAILED", error: "Job lease expired; recovered as abandoned after process restart/interruption." },
+    });
+    if (claimed.count === 0) continue;
+    if (job.participantId) {
+      await prisma.competitionParticipant.updateMany({
+        where: { id: job.participantId, status: { in: ["PENDING", "RUNNING", "EVALUATING"] } },
+        data: { status: "INFRA_ERROR", failureKind: "INFRA_ERROR", failureReason: "Recovered: execution lease expired (worker interrupted). No score was fabricated.", finishedAt: now },
+      });
+    }
+    affectedCompetitions.add(job.competitionId);
+    await emitEvent(job.competitionId, job.participantId, "agent.failed", "INFRA_ERROR", "Recovered abandoned job after lease expiry (worker interrupted).", { recovered: true }).catch(() => undefined);
+  }
+  for (const competitionId of affectedCompetitions) {
+    await finalizeCompetitionIfTerminal(competitionId).catch(() => undefined);
+  }
+  return { recovered: stale.length };
+}
+
+async function finalizeCompetitionIfTerminal(competitionId: string): Promise<void> {
+  const comp = await prisma.competition.findUnique({
+    where: { id: competitionId },
+    include: { participants: { include: { evaluation: { select: { id: true } } } } },
+  });
+  if (!comp || ["COMPLETED", "FAILED", "CANCELLED"].includes(comp.status)) return;
+  const terminal = ["SCORED", "FAILED", "TIMEOUT", "INFRA_ERROR", "CANCELLED"];
+  if (!comp.participants.every((pp) => terminal.includes(pp.status))) return;
+  const anyScored = comp.participants.some((pp) => pp.evaluation);
+  const path: Record<string, string[]> = {
+    PREPARING: ["RUNNING", "EVALUATING"],
+    RUNNING: ["EVALUATING"],
+    EVALUATING: [],
+    QUEUED: ["PREPARING", "RUNNING", "EVALUATING"],
+  };
+  for (const step of path[comp.status] ?? []) {
+    await prisma.competition.update({ where: { id: competitionId }, data: { status: step } });
+  }
+  if (anyScored) {
+    await setCompetitionStatus(competitionId, "COMPLETED");
+    await emitEvent(competitionId, null, "competition.completed", "COMPLETED", "Competition completed (recovered after interruption).", { recovered: true });
+  } else {
+    await prisma.competition.update({
+      where: { id: competitionId },
+      data: { status: "FAILED", completedAt: new Date(), error: "All participants failed or were lost to interruption; no scores were fabricated." },
+    });
+    await emitEvent(competitionId, null, "competition.completed", "FAILED", "Competition failed after recovery: no scored participants (no scores fabricated).", { recovered: true });
+  }
+}
+
+async function touchJob(id: string): Promise<void> {
+  await prisma.executionJob.update({ where: { id }, data: { lockedAt: new Date() } }).catch(() => undefined);
 }
 
 export async function processCompetition(competitionId: string): Promise<void> {
@@ -222,6 +298,7 @@ export async function processCompetition(competitionId: string): Promise<void> {
         continue;
       }
 
+      await touchJob(agentJob.id);
       await emitEvent(competitionId, pid, "agent.patch_generated", "RUNNING", `Patch generated: ${patchSummary}`, { changedFiles: changed });
       await prisma.competitionParticipant.update({ where: { id: pid }, data: { status: "EVALUATING" } });
       await emitEvent(competitionId, pid, "tests.started", "EVALUATING", "Running visible, hidden and regression tests in the sandbox.", {});
@@ -243,11 +320,13 @@ export async function processCompetition(competitionId: string): Promise<void> {
       for (const f of hiddenFiles) results.push(...(await runTestFile(workspace, path.join(workspace, "tests/hidden", path.basename(f)), "hidden", "HIDDEN", runner, limits)));
       for (const f of regressionFiles) results.push(...(await runTestFile(workspace, path.join(workspace, "tests/regression", path.basename(f)), "regression", "REGRESSION", runner, limits)));
 
-      for (const r of results) {
-        await prisma.testResult.create({
+      const testOps = results.map((r) =>
+        prisma.testResult.create({
           data: { participantId: pid, testName: r.name, suite: r.suite, kind: r.kind, status: r.status, durationMs: r.durationMs, output: r.output?.slice(0, 4000) || null },
-        });
-      }
+        })
+      );
+      if (testOps.length) await prisma.$transaction(testOps);
+      await touchJob(agentJob.id);
       await emitEvent(competitionId, pid, "tests.completed", "EVALUATING", `Tests finished: ${results.filter((r) => r.status === "PASS").length}/${results.length} passing.`, {
         passed: results.filter((r) => r.status === "PASS").length,
         total: results.length,
@@ -265,8 +344,10 @@ export async function processCompetition(competitionId: string): Promise<void> {
         infraError: false,
       });
 
+      const finalStatus = runResult.outcome === "TIMEOUT" ? "TIMEOUT" : "SCORED";
+      const persistOps: any[] = [];
       if (score) {
-        await prisma.evaluationResult.create({
+        persistOps.push(prisma.evaluationResult.create({
           data: {
             participantId: pid,
             totalScore: score.total,
@@ -279,19 +360,23 @@ export async function processCompetition(competitionId: string): Promise<void> {
             breakdownJson: JSON.stringify(score),
             scoringVersion: score.scoringVersion,
           },
-        });
+        }));
         anyScored = true;
       }
-
-      await prisma.competitionParticipant.update({
-        where: { id: pid },
-        data: {
-          status: runResult.outcome === "TIMEOUT" ? "TIMEOUT" : "SCORED",
-          failureKind: runResult.outcome === "TIMEOUT" ? "TIMEOUT" : null,
-          failureReason: runResult.outcome === "TIMEOUT" ? runResult.summary : null,
-          finishedAt: new Date(),
-        },
-      });
+      persistOps.push(
+        prisma.competitionParticipant.update({
+          where: { id: pid },
+          data: {
+            status: finalStatus,
+            failureKind: runResult.outcome === "TIMEOUT" ? "TIMEOUT" : null,
+            failureReason: runResult.outcome === "TIMEOUT" ? runResult.summary : null,
+            finishedAt: new Date(),
+          },
+        })
+      );
+      // Atomic: a score without its participant status (or vice versa) can
+      // never be observed by readers after a crash mid-write.
+      await prisma.$transaction(persistOps);
       await prisma.executionJob.update({ where: { id: agentJob.id }, data: { status: "COMPLETED" } }).catch(() => undefined);
       await emitEvent(competitionId, pid, "evaluation.completed", "EVALUATING", score ? `Evaluation complete. Total score ${score.total}/100 (${score.passed ? "all functional tests pass" : "functional tests incomplete"}).` : "Evaluation produced no score.", { score: score?.total ?? null });
     } catch (err: any) {

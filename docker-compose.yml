@@ -53,6 +53,14 @@ services:
     # /var/run/docker.sock — deliberately NOT mounted by default (least
     # privilege). Set RUNNER_MODE=local for containerised deployments, or
     # run the app on a host with a daemon and add the socket mount consciously.
+    # WARNING: with no daemon mounted, RUNNER_MODE=auto falls back to the
+    # LOCAL runner — process isolation only, executes untrusted code with the
+    # app user's privileges. Local mode is for development/demo ONLY and is
+    # unsafe for public multi-tenancy. Docker mode itself was not execution-
+    # verified in the release gates (no daemon available; container argv is
+    # unit-tested) — smoke-test RUNNER_MODE=docker on your host first.
+    # The db service below provides PostgreSQL for the provider-switch path;
+    # the app still defaults to SQLite until you switch provider + URL.
 
 volumes:
   agentzero-pgdata:

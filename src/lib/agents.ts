@@ -134,15 +134,15 @@ function buildPrompt(ctx: AgentContext): string {
 }
 
 async function fetchJson(url: string, init: RequestInit, timeoutMs: number): Promise<any> {
-  const { assertSafeOutboundUrl } = await import("./urlguard");
+  const { guardedFetch } = await import("./urlguard");
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     let current = url;
     for (let hop = 0; hop <= 3; hop++) {
-      // SSRF guard: validate the initial URL and every redirect hop.
-      await assertSafeOutboundUrl(current);
-      const res = await fetch(current, { ...init, redirect: "manual", signal: ctrl.signal });
+      // SSRF guard: validated pre-flight AND again at connect time (DNS
+      // rebinding defence) on the initial URL and every redirect hop.
+      const res = await guardedFetch(current, { ...init, redirect: "manual", signal: ctrl.signal });
       if (res.status >= 300 && res.status < 400) {
         const loc = res.headers.get("location");
         if (!loc) throw new Error(`Provider HTTP ${res.status} redirect without location`);

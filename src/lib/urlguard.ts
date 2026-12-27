@@ -126,6 +126,123 @@ export async function assertSafeOutboundUrl(rawUrl: string, opts: { tolerantDns?
   return url;
 }
 
+// ---------------------------------------------------------------------------
+// Connection-time enforcement (Gate 2)
+//
+// Pre-flight URL validation alone is vulnerable to DNS rebinding: an attacker
+// hostname can resolve publicly during validation, then rebind to a private
+// address at connect time. `guardedFetch` closes that window by validating
+// DNS answers inside the connect lookup itself (undici `Agent` connect
+// option): every resolved address is policy-checked at the moment the TCP
+// connection is made, and the connection is refused if any answer is
+// private/metadata (unless local endpoints are explicitly allowed).
+// TLS still validates certificates against the original hostname (SNI/cert
+// use the URL host, not the resolved IP), so pinning to a validated answer
+// does not weaken TLS.
+//
+// Limitations (documented, see SECURITY.md):
+// - Direct connections only: env proxies (HTTP(S)_PROXY) are intentionally
+//   NOT honoured by guardedFetch. Deployments that require egress proxies
+//   must enforce egress policy at the network layer instead.
+// - Literal-IP URLs don't go through DNS; they are validated pre-flight and
+//   are immutable, so no rebinding window exists for them.
+// ---------------------------------------------------------------------------
+
+export type ResolveAllFn = (hostname: string) => Promise<{ address: string; family: number }[]>;
+
+const defaultResolver: ResolveAllFn = async (hostname) => dns.lookup(hostname, { all: true });
+
+/** Build a connect-time lookup function enforcing the address policy. */
+export function makeGuardedLookup(resolveAll: ResolveAllFn = defaultResolver) {
+  return function guardedLookup(
+    hostname: string,
+    options: any,
+    callback: (err: any, address?: any, family?: number) => void
+  ) {
+    if (typeof options === "function") {
+      callback = options;
+      options = {};
+    }
+    (async () => {
+      const literal = net.isIP(hostname) ? hostname : null;
+      const records: { address: string; family: number }[] = literal
+        ? [{ address: literal, family: net.isIP(literal) }]
+        : await resolveAll(hostname);
+      if (!records.length) {
+        const err: any = new Error(`SSRF guard: no addresses resolved for host`);
+        err.code = "SSRF_BLOCKED";
+        callback(err);
+        return;
+      }
+      for (const r of records) {
+        if (isMetadataIp(r.address)) {
+          const err: any = new Error("SSRF guard: host resolves to a cloud metadata address");
+          err.code = "SSRF_BLOCKED";
+          callback(err);
+          return;
+        }
+        if (isPrivateIp(r.address) && !allowPrivateEndpoints()) {
+          const err: any = new Error("SSRF guard: host resolves to a private/loopback address at connect time");
+          err.code = "SSRF_BLOCKED";
+          callback(err);
+          return;
+        }
+      }
+      if (options?.all) callback(null, records);
+      else callback(null, records[0].address, records[0].family);
+    })().catch((e) => {
+      const err: any = e instanceof Error ? e : new Error(String(e));
+      if (!err.code) err.code = "SSRF_BLOCKED";
+      callback(err);
+    });
+  };
+}
+
+let sharedAgent: any = null;
+async function dispatcher() {
+  if (!sharedAgent) {
+    const { Agent } = await import("undici");
+    sharedAgent = new Agent({ connect: { lookup: makeGuardedLookup(), timeout: 10_000 } });
+  }
+  return sharedAgent;
+}
+
+/**
+ * fetch() with connection-time SSRF enforcement. Performs the same pre-flight
+ * URL validation as assertSafeOutboundUrl, then connects through a DNS
+ * lookup that re-validates every answer at connect time.
+ */
+export async function guardedFetch(rawUrl: string, init: RequestInit & { timeoutMs?: number } = {}): Promise<Response> {
+  const url = await assertSafeOutboundUrl(rawUrl);
+  const { fetch: undiciFetch } = await import("undici");
+  const { timeoutMs, signal, ...rest } = init as any;
+  const ctrl = new AbortController();
+  const timer = timeoutMs ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+  const onAbort = () => ctrl.abort();
+  signal?.addEventListener?.("abort", onAbort);
+  try {
+    return (await undiciFetch(url.toString(), {
+      ...rest,
+      redirect: rest.redirect ?? "manual",
+      dispatcher: await dispatcher(),
+      signal: ctrl.signal,
+    })) as unknown as Response;
+  } catch (e: any) {
+    const causeMsg = e?.cause?.message || e?.message || "";
+    if (String(causeMsg).includes("SSRF guard")) {
+      throw new Error(urlIsPrivateMessage(rawUrl, causeMsg));
+    }
+    throw e;
+  } finally {
+    if (timer) clearTimeout(timer);
+    signal?.removeEventListener?.("abort", onAbort);
+  }
+}
+
+function urlIsPrivateMessage(_rawUrl: string, causeMsg: string): string {
+  return `Blocked outbound URL: ${causeMsg.replace(/^SSRF guard:\s*/, "")}`;
+}
+
 /** Creation-time validation: returns an error message or null. */
 export async function outboundUrlError(rawUrl: string | null | undefined): Promise<string | null> {
   if (!rawUrl) return null;

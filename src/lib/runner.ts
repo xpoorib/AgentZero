@@ -109,6 +109,34 @@ export function sandboxEnv(workspace: string): NodeJS.ProcessEnv {
   };
 }
 
+/**
+ * Build the `docker run` argv for a sandboxed command. Pure function so the
+ * security-relevant flags can be unit-verified without a daemon.
+ * `limits.image` is accepted for type compatibility but IGNORED — the image
+ * comes only from AGENTZERO_SANDBOX_IMAGE (operator-controlled).
+ */
+export function buildDockerArgs(
+  argv: string[],
+  workspace: string,
+  limits?: { cpu?: number; memoryMb?: number; image?: string }
+): string[] {
+  const { cpu, memoryMb } = clampLimits(limits);
+  return [
+    "run", "--rm", "--network", "none",
+    "--cpus", String(cpu),
+    "--memory", `${memoryMb}m`,
+    "--pids-limit", "128",
+    "--cap-drop=ALL",
+    "--security-opt=no-new-privileges:true",
+    "--read-only",
+    "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
+    "-v", `${workspace}:/workspace:rw`,
+    "-w", "/workspace",
+    sandboxImage(),
+    ...argv,
+  ];
+}
+
 /** Note: `limits.image` is accepted for type compatibility but IGNORED — the sandbox image comes only from AGENTZERO_SANDBOX_IMAGE. */
 export async function runCommand(
   argv: string[],
@@ -116,21 +144,7 @@ export async function runCommand(
 ): Promise<CommandResult> {
   const started = Date.now();
   if (opts.runner === "docker") {
-    const { cpu, memoryMb } = clampLimits(opts.limits);
-    const dockerArgs = [
-      "run", "--rm", "--network", "none",
-      "--cpus", String(cpu),
-      "--memory", `${memoryMb}m`,
-      "--pids-limit", "128",
-      "--cap-drop=ALL",
-      "--security-opt=no-new-privileges:true",
-      "--read-only",
-      "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
-      "-v", `${opts.cwd}:/workspace:rw`,
-      "-w", "/workspace",
-      sandboxImage(),
-      ...argv,
-    ];
+    const dockerArgs = buildDockerArgs(argv, opts.cwd, opts.limits);
     return runProcess("docker", dockerArgs, { cwd: opts.cwd, timeoutMs: opts.timeoutMs, env: process.env });
   }
   if (opts.limits?.cpu) {

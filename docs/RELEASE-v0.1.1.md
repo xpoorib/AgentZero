@@ -62,3 +62,15 @@ See SECURITY.md (threat model, SSRF policy, public-by-design competition visibil
 
 ## Verification performed
 28 automated tests (unit + real-execution integration), lint/typecheck clean, production build passes, clean-install simulation from a fresh copy (install → bootstrap → seed → build → start → login), and live attack probes re-run against the patched build (SSRF blocked at creation and runtime with zero listener hits; redaction verified anon-vs-owner; CLI-in-local refused; repo payloads token-free; duplicate-start rejected; oversized body 413).
+
+## Addendum — final-gate hardening (unreleased, on top of the build above)
+
+⚠️ The items below were added after the verification above and MUST be included
+(mind the updated test count) before this release is published. They are not
+yet tagged or released.
+
+- **Connection-time SSRF enforcement (Gate 2):** `guardedFetch` re-validates every DNS answer inside the undici connect lookup — private/loopback/link-local/metadata answers (including mixed sets and IPv4-mapped IPv6) are refused at connect time, closing DNS-rebinding TOCTOU. Live-verified through the real server with a DNS-flipping probe (creation/runtime pre-flight saw a public IP, connect flipped to loopback → run failed `AGENT_ERROR`, null score, zero loopback-listener hits). Env proxies are intentionally not honoured.
+- **Job leases + abandoned-job recovery (Gate 3):** persisted `ExecutionJob` leases (20 min, phase heartbeats), recovery sweep finalizing expired jobs as `INFRA_ERROR` with no fabricated scores, per-process concurrency cap of 2, and transactional persistence for test results and evaluation+participant updates. Integration-tested against a throwaway DB; live competition re-run produced unchanged scores (Reference 100 / No-Op 69.23). Redis/distributed workers are **not** implemented — single-instance topology only.
+- **Docker (Gate 1): ⛔ BLOCKED in the gate environment.** No Docker daemon/socket/Compose was available, so no container execution was verified and no local fallback was dressed up as success. Container argv is built by the pure `buildDockerArgs` and unit-tested; operators must smoke-test `RUNNER_MODE=docker` on their host.
+- **Database (Gate 4):** `scripts/check-schema-parity.mjs` asserts schema↔bootstrap parity (21 models); SQLite FK enforcement probe-verified; clean-install rerun passes (46/46 tests, lint/typecheck clean, build + smoke routes 200). PostgreSQL execution remains unverified (no server in gate env).
+- **Tests:** 46 total (connection-time DNS guard, Docker argv, symlink attacks, job recovery).

@@ -4,6 +4,27 @@ All notable changes to AgentZero are documented here. This project follows [Keep
 
 ## [Unreleased]
 
+Final-gate hardening on top of v0.1.1 (not yet tagged/released).
+
+### Security
+- **Connection-time SSRF enforcement**: `guardedFetch` (`src/lib/urlguard.ts`) validates every DNS answer inside the undici connect lookup, closing the DNS-rebinding TOCTOU window that pre-flight validation alone leaves open. Mixed public+private answer sets, IPv4-mapped IPv6, and metadata addresses are rejected at connect time; redirect hops re-enter the guarded path. Live-verified with a DNS-flipping probe against a loopback listener (zero hits, null score, `AGENT_ERROR`). Direct connections only — env proxies are intentionally not honoured; use network-level egress policy where a proxy is required.
+- **Docker argv**: container arguments are built by the pure, unit-tested `buildDockerArgs` in `src/lib/runner.ts` (operator-only image, `--cap-drop=ALL`, `no-new-privileges`, read-only rootfs, clamped limits). ⚠️ Actual container execution remains **unverified** — no Docker daemon was available in the gate environment (see Known limitations).
+
+### Reliability
+- **Job leases + recovery**: `ExecutionJob` rows carry a 20-minute lease refreshed by phase heartbeats. Expired leases are recovered by a sweep: participant → `INFRA_ERROR` (no fabricated score), job failed with reason, competition finalized when nothing live remains. Idempotent; covered by an integration test against a throwaway DB.
+- **Concurrency cap**: at most 2 competitions run in-process at once (`MAX_CONCURRENT_COMPETITIONS` in `src/lib/engine.ts`).
+- **Transactional persistence**: per-participant test results and the evaluation+participant-status update are written in single transactions (no partial results on failure). Live re-run confirmed unchanged scores (Reference 100 / No-Op 69.23).
+- **Schema parity check**: `scripts/check-schema-parity.mjs` asserts every Prisma scalar field exists as a column in the bootstrapped SQLite DB (and vice versa) — 21 models match. SQLite FK enforcement probe-verified.
+
+### Tests
+- 46 total (was 28): connection-time DNS guard cases (private/mixed/mapped-IPv6/metadata), `buildDockerArgs` argv cases, template/write symlink attacks, abandoned-job recovery. Clean-install rerun (fresh copy: `npm ci` → bootstrap → parity → typecheck → lint → tests → build → start) passes.
+
+### Known limitations (honest)
+- **Docker execution is BLOCKED/unverified in the gate environment** — no daemon, socket, or Compose available; no silent local fallback was used to claim success. Operators must smoke-test `RUNNER_MODE=docker` on their own host.
+- PostgreSQL path is implemented (provider switch + pg adapter) but was not executed against a live server in the gates.
+- Distributed execution (Redis queue, distributed locks, separate workers) is **not implemented**; the verified topology is a single app instance owning the in-process queue.
+- SSE remains unauthenticated by design for public competitions, mitigated by existence checks, a 10-minute stream cap, and non-owner redaction.
+
 ## [0.1.1] — Security hardening (audit fixes)
 
 ### Security

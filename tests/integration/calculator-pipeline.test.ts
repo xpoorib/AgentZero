@@ -99,3 +99,34 @@ describe("Fix Broken Calculator — real pipeline", () => {
     void adapter;
   }, 60_000);
 });
+
+describe("symlink attacks (Gate 5)", () => {
+  it("template copy excludes symlinked entries", async () => {
+    const os = await import("node:os");
+    const tpl = await fs.mkdtemp(path.join(os.tmpdir(), "az-tpl-"));
+    await fs.mkdir(path.join(tpl, "src"), { recursive: true });
+    await fs.writeFile(path.join(tpl, "src/real.ts"), "export const x = 1;\n");
+    await fs.symlink("/etc/passwd", path.join(tpl, "src/link.txt"));
+    const ws = await createWorkspace(tpl, "test-symlink-tpl");
+    workspaces.push(ws);
+    const names = await fs.readdir(path.join(ws, "src"));
+    expect(names).toContain("real.ts");
+    expect(names).not.toContain("link.txt");
+    await fs.rm(tpl, { recursive: true, force: true });
+  }, 60_000);
+
+  it("writes through a symlinked directory cannot escape the workspace", async () => {
+    const os = await import("node:os");
+    const ws = await createWorkspace(templateDir, "test-symlink-write");
+    workspaces.push(ws);
+    const outside = await fs.mkdtemp(path.join(os.tmpdir(), "az-outside-"));
+    try {
+      await fs.symlink(outside, path.join(ws, "src/escape"), "dir");
+      const { writeWorkspaceFile } = await import("@/lib/runner");
+      await expect(writeWorkspaceFile(ws, "src/escape/pwned.txt", "pwned")).rejects.toThrow(/outside its workspace/);
+      await expect(fs.access(path.join(outside, "pwned.txt"))).rejects.toThrow();
+    } finally {
+      await fs.rm(outside, { recursive: true, force: true });
+    }
+  }, 60_000);
+});

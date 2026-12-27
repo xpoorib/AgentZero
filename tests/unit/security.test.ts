@@ -57,3 +57,55 @@ describe("public-view redaction", () => {
     expect(isOwnerOrAdmin(null, "a")).toBe(false);
   });
 });
+
+describe("connection-time DNS guard (Gate 2, rebinding defence)", () => {
+  const lookupAsync = (lookup: any, host: string, options: any = {}) =>
+    new Promise<any>((resolve, reject) => {
+      lookup(host, options, (err: any, address: any, family: any) => (err ? reject(err) : resolve({ address, family })));
+    });
+
+  it("blocks a public hostname that rebinds to loopback at connect time", async () => {
+    const { makeGuardedLookup } = await import("@/lib/urlguard");
+    const lookup = makeGuardedLookup(async () => [{ address: "127.0.0.1", family: 4 }]);
+    await expect(lookupAsync(lookup, "innocent.example.com")).rejects.toThrow(/private\/loopback/);
+  });
+  it("blocks when ANY answer is private (mixed records)", async () => {
+    const { makeGuardedLookup } = await import("@/lib/urlguard");
+    const lookup = makeGuardedLookup(async () => [
+      { address: "93.184.216.34", family: 4 },
+      { address: "10.0.0.9", family: 4 },
+    ]);
+    await expect(lookupAsync(lookup, "mixed.example.com")).rejects.toThrow(/private\/loopback/);
+  });
+  it("blocks IPv4-mapped IPv6 private answers", async () => {
+    const { makeGuardedLookup } = await import("@/lib/urlguard");
+    const lookup = makeGuardedLookup(async () => [{ address: "::ffff:192.168.0.1", family: 6 }]);
+    await expect(lookupAsync(lookup, "mapped.example.com")).rejects.toThrow();
+  });
+  it("blocks metadata addresses at connect time even for public names", async () => {
+    const { makeGuardedLookup } = await import("@/lib/urlguard");
+    const lookup = makeGuardedLookup(async () => [{ address: "169.254.169.254", family: 4 }]);
+    await expect(lookupAsync(lookup, "sneaky.example.com")).rejects.toThrow(/metadata/);
+  });
+  it("allows genuinely public answers", async () => {
+    const { makeGuardedLookup } = await import("@/lib/urlguard");
+    const lookup = makeGuardedLookup(async () => [{ address: "93.184.216.34", family: 4 }]);
+    const res = await lookupAsync(lookup, "example.com");
+    expect(res.address).toBe("93.184.216.34");
+  });
+  it("honours the operator opt-in for private endpoints, but metadata stays blocked pre-flight", async () => {
+    const prev = process.env.ALLOW_PRIVATE_AGENT_ENDPOINTS;
+    process.env.ALLOW_PRIVATE_AGENT_ENDPOINTS = "true";
+    try {
+      const { makeGuardedLookup } = await import("@/lib/urlguard");
+      const lookup = makeGuardedLookup(async () => [{ address: "127.0.0.1", family: 4 }]);
+      const res = await lookupAsync(lookup, "ollama.local");
+      expect(res.address).toBe("127.0.0.1");
+      // Metadata literal still blocked by pre-flight validation:
+      await expect(assertSafeOutboundUrl("http://169.254.169.254/")).rejects.toThrow(/metadata/);
+    } finally {
+      if (prev === undefined) delete process.env.ALLOW_PRIVATE_AGENT_ENDPOINTS;
+      else process.env.ALLOW_PRIVATE_AGENT_ENDPOINTS = prev;
+    }
+  });
+});
