@@ -1,0 +1,20 @@
+node_modules/
+.next/
+out/
+dist/
+.env
+.env.local
+*.db
+*.db-journal
+dev.db
+prisma/*.db
+agentzero-workspaces/
+coverage/
+.DS_Store
+*.log
+next-env.d.ts
+.vercel/
+Unselected files/
+
+generated/
+tsconfig.tsbuildinfo

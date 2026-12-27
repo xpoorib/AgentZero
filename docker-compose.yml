@@ -1,0 +1,58 @@
+name: agentzero
+
+# Local development stack: PostgreSQL + the AgentZero app.
+#
+#   docker compose up --build
+#   # then (inside the app container or host): npm run db:migrate / db:seed
+#
+# For production PostgreSQL, set the Prisma datasource provider to
+# "postgresql" and DATABASE_URL to the value below (see README → Database).
+# The app container defaults to the zero-infra SQLite/libsql path unless you
+# switch providers; the database service is provided for the Postgres path
+# and for running the Docker sandbox runner on the host.
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: agentzero
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-agentzero-dev-password}
+      POSTGRES_DB: agentzero
+    ports:
+      - "5432:5432"
+    volumes:
+      - agentzero-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agentzero -d agentzero"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      # SQLite (default, zero-infra) — change provider + URL for Postgres.
+      DATABASE_URL: ${DATABASE_URL:-file:./dev.db}
+      AUTH_SECRET: ${AUTH_SECRET:?set AUTH_SECRET in .env (openssl rand -hex 32)}
+      AGENTZERO_ENCRYPTION_KEY: ${AGENTZERO_ENCRYPTION_KEY:-}
+      NEXT_PUBLIC_APP_URL: ${NEXT_PUBLIC_APP_URL:-http://localhost:3000}
+      RUNNER_MODE: ${RUNNER_MODE:-auto}
+      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+      GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./sample-benchmarks:/app/sample-benchmarks:ro
+    # NOTE: the Docker *sandbox runner* spawns sibling containers; that needs
+    # access to a Docker daemon. In Compose this is normally done by mounting
+    # /var/run/docker.sock — deliberately NOT mounted by default (least
+    # privilege). Set RUNNER_MODE=local for containerised deployments, or
+    # run the app on a host with a daemon and add the socket mount consciously.
+
+volumes:
+  agentzero-pgdata:

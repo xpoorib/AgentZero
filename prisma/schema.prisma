@@ -1,0 +1,423 @@
+// AgentZero — Prisma schema.
+//
+// Provider note (honest limitation, see README "Database"):
+// The committed schema targets SQLite so the project runs anywhere with zero
+// infrastructure (local dev, CI, this demo sandbox). Production deployments
+// use PostgreSQL: change `provider` below to "postgresql", point DATABASE_URL
+// at Postgres (see docker-compose.yml), and run `prisma migrate dev` afresh.
+// The schema deliberately avoids provider-specific types (no enums/arrays;
+// flexible payloads are `*Json` strings) so the switch is a one-line change.
+
+generator client {
+  provider   = "prisma-client"
+  output     = "../generated/prisma"
+  // "client" = WASM query/compiler engine driven by a driver adapter
+  // (@prisma/adapter-libsql locally, @prisma/adapter-pg for PostgreSQL).
+  // No native engine binary is downloaded at generate time.
+  engineType = "client"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Identity & organizations
+// ---------------------------------------------------------------------------
+
+model User {
+  id                  String    @id @default(cuid())
+  email               String    @unique
+  name                String?
+  passwordHash        String?
+  role                String    @default("USER") // USER | ADMIN
+  githubId            String?   @unique
+  githubLogin         String?
+  githubTokenEncrypted String?
+  emailVerifiedAt     DateTime?
+  deletedAt           DateTime?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  profile      UserProfile?
+  memberships  OrganizationMember[]
+  repositories Repository[]
+  connections  RepositoryConnection[]
+  agents       Agent[]
+  benchmarks   Benchmark[]
+  competitions Competition[]
+  apiKeys      ApiKey[]
+  auditLogs    AuditLog[]
+
+  @@index([createdAt])
+}
+
+model UserProfile {
+  id        String  @id @default(cuid())
+  userId    String  @unique
+  user      User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  avatarUrl String?
+  bio       String?
+  timezone  String  @default("UTC")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model Organization {
+  id        String   @id @default(cuid())
+  name      String
+  slug      String   @unique
+  createdBy String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  members   OrganizationMember[]
+}
+
+model OrganizationMember {
+  id             String       @id @default(cuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  userId         String
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role           String       @default("MEMBER") // OWNER | ADMIN | MEMBER
+  createdAt      DateTime     @default(now())
+
+  @@unique([organizationId, userId])
+  @@index([userId])
+}
+
+// ---------------------------------------------------------------------------
+// Repositories & GitHub connections
+// ---------------------------------------------------------------------------
+
+model Repository {
+  id            String   @id @default(cuid())
+  ownerId       String?
+  ownerUser     User?    @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  githubId      String?
+  owner         String   // GitHub owner login, or local owner for manual repos
+  name          String
+  fullName      String
+  url           String
+  defaultBranch String   @default("main")
+  description   String?
+  language      String?
+  isPrivate     Boolean  @default(false)
+  source        String   @default("MANUAL") // MANUAL | GITHUB_OAUTH
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  connections   RepositoryConnection[]
+  competitions  Competition[]
+
+  @@unique([owner, name])
+  @@index([ownerId])
+}
+
+model RepositoryConnection {
+  id            String     @id @default(cuid())
+  userId        String
+  user          User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  repositoryId  String
+  repository    Repository @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  selectedBranch String    @default("main")
+  status        String     @default("CONNECTED") // CONNECTED | REVOKED | ERROR
+  // Encrypted at rest, server-side only. Never serialized to clients.
+  accessTokenEncrypted String?
+  createdAt     DateTime   @default(now())
+  updatedAt     DateTime   @updatedAt
+
+  @@unique([userId, repositoryId])
+  @@index([repositoryId])
+}
+
+// ---------------------------------------------------------------------------
+// Agents
+// ---------------------------------------------------------------------------
+
+model Agent {
+  id            String   @id @default(cuid())
+  ownerId       String?
+  owner         User?    @relation(fields: [ownerId], references: [id], onDelete: SetNull)
+  name          String
+  kind          String   // OPENAI_COMPATIBLE | ANTHROPIC | GEMINI | CUSTOM_HTTP | CLI | MANUAL_PATCH | REFERENCE_DEMO | NOOP_DEMO
+  provider      String   @default("Custom")
+  model         String?
+  baseUrl       String?  // OpenAI-compatible base URL / custom endpoint
+  command       String?  // CLI agents: shell command template ({workspace} placeholder)
+  patchText     String?  // MANUAL_PATCH agents: unified diff supplied by the owner
+  systemPrompt  String?
+  configJson    String   @default("{}")
+  isDemo        Boolean  @default(false)
+  isActive      Boolean  @default(true)
+  languagesJson String   @default("[]")
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  credentials   AgentCredential[]
+  participants  CompetitionParticipant[]
+
+  @@index([ownerId])
+  @@index([kind])
+}
+
+model AgentCredential {
+  id              String   @id @default(cuid())
+  agentId         String
+  agent           Agent    @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  kind            String   @default("API_KEY") // API_KEY | ACCESS_TOKEN
+  encryptedValue  String   // AES-256-GCM ciphertext — never returned by the API
+  lastFour        String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@index([agentId])
+}
+
+// ---------------------------------------------------------------------------
+// Benchmarks
+// ---------------------------------------------------------------------------
+
+model Benchmark {
+  id          String   @id @default(cuid())
+  slug        String   @unique
+  name        String
+  description String
+  category    String   // BUG_FIX | FEATURE | REFACTOR | TEST_GEN | PERFORMANCE | SECURITY | DOCS
+  difficulty  String   @default("MEDIUM") // EASY | MEDIUM | HARD | EXPERT
+  language    String   @default("TypeScript")
+  visibility  String   @default("PUBLIC") // PUBLIC | PRIVATE
+  ownerId     String?
+  owner       User?    @relation(fields: [ownerId], references: [id], onDelete: SetNull)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  versions    BenchmarkVersion[]
+  // (competitions relate via BenchmarkVersion — no direct field here)
+
+  @@index([category])
+  @@index([language])
+}
+
+model BenchmarkVersion {
+  id                String    @id @default(cuid())
+  benchmarkId       String
+  benchmark         Benchmark @relation(fields: [benchmarkId], references: [id], onDelete: Cascade)
+  version           String    @default("1.0.0")
+  // Local template directory (relative to SAMPLE_BENCHMARK_ROOT / repo root)
+  // or a git URL for remote benchmarks. Bundled sample: "calculator".
+  repoPath          String
+  repoUrl           String?
+  targetBranch      String    @default("main")
+  startingCommit    String?
+  taskInstructions  String
+  setupInstructions String    @default("")
+  expectedBehavior  String    @default("")
+  // Comma/semicolon-free JSON arrays stored as text for provider portability.
+  testCommandJson   String    @default("[\"npm\",\"test\"]")
+  visibleTestFilesJson String @default("[]") // file names inside tests/visible/
+  hiddenTestFilesJson  String @default("[]") // file names inside tests/hidden/ — contents never exposed to agents
+  regressionTestFilesJson String @default("[]")
+  timeLimitSec      Int       @default(300)
+  resourceLimitsJson String   @default("{\"cpu\":1,\"memoryMb\":512,\"diskMb\":256}")
+  createdAt         DateTime  @default(now())
+  tests             BenchmarkTest[]
+  competitions      Competition[]
+
+  @@unique([benchmarkId, version])
+  @@index([benchmarkId])
+}
+
+model BenchmarkTest {
+  id           String           @id @default(cuid())
+  versionId    String
+  version      BenchmarkVersion @relation(fields: [versionId], references: [id], onDelete: Cascade)
+  name         String
+  kind         String           @default("VISIBLE") // VISIBLE | HIDDEN | REGRESSION
+  commandJson  String           @default("[]")
+  createdAt    DateTime         @default(now())
+
+  @@index([versionId])
+}
+
+// ---------------------------------------------------------------------------
+// Competitions & execution
+// ---------------------------------------------------------------------------
+
+model Competition {
+  id                 String           @id @default(cuid())
+  name               String
+  createdById        String?
+  createdBy          User?            @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  benchmarkVersionId String
+  benchmarkVersion   BenchmarkVersion @relation(fields: [benchmarkVersionId], references: [id], onDelete: Restrict)
+  repositoryId       String?
+  repository         Repository?      @relation(fields: [repositoryId], references: [id], onDelete: SetNull)
+  status             String           @default("DRAFT") // DRAFT|QUEUED|PREPARING|RUNNING|EVALUATING|COMPLETED|FAILED|CANCELLED
+  source             String           @default("COMMUNITY") // OFFICIAL|COMMUNITY|DEMONSTRATION
+  scoringVersion     String           @default("scoring-v1")
+  runnerMode         String?          // local|docker|mock — recorded honestly per run
+  error              String?
+  startedAt          DateTime?
+  completedAt        DateTime?
+  createdAt          DateTime         @default(now())
+  updatedAt          DateTime         @updatedAt
+  participants       CompetitionParticipant[]
+  jobs               ExecutionJob[]
+  events             ExecutionEvent[]
+
+  @@index([status])
+  @@index([createdAt])
+}
+
+model CompetitionParticipant {
+  id            String      @id @default(cuid())
+  competitionId String
+  competition   Competition @relation(fields: [competitionId], references: [id], onDelete: Cascade)
+  agentId       String
+  agent         Agent       @relation(fields: [agentId], references: [id], onDelete: Restrict)
+  status        String      @default("PENDING") // PENDING|RUNNING|EVALUATING|SCORED|FAILED|TIMEOUT|INFRA_ERROR|CANCELLED
+  failureKind   String?     // TEST_FAILURE|TIMEOUT|INFRA_ERROR|AGENT_ERROR|...
+  failureReason String?
+  durationMs    Int?
+  tokenUsage    Int?
+  costUsd       Float?
+  patchSummary  String?
+  patchText     String?
+  changedFilesJson String   @default("[]")
+  startedAt     DateTime?
+  finishedAt    DateTime?
+  createdAt     DateTime    @default(now())
+  updatedAt     DateTime    @updatedAt
+  jobs          ExecutionJob[]
+  events        ExecutionEvent[]
+  artifacts     ExecutionArtifact[]
+  testResults   TestResult[]
+  evaluation    EvaluationResult?
+
+  @@unique([competitionId, agentId])
+  @@index([competitionId])
+  @@index([agentId])
+}
+
+model ExecutionJob {
+  id            String                  @id @default(cuid())
+  competitionId String
+  competition   Competition             @relation(fields: [competitionId], references: [id], onDelete: Cascade)
+  participantId String?
+  participant   CompetitionParticipant? @relation(fields: [participantId], references: [id], onDelete: Cascade)
+  type          String                  // AGENT_RUN | EVALUATE
+  status        String                  @default("QUEUED") // QUEUED|RUNNING|COMPLETED|FAILED|CANCELLED
+  attempts      Int                     @default(0)
+  maxAttempts   Int                     @default(2)
+  payloadJson   String                  @default("{}")
+  error         String?
+  lockedAt      DateTime?
+  createdAt     DateTime                @default(now())
+  updatedAt     DateTime                @updatedAt
+
+  @@index([status, createdAt])
+  @@index([competitionId])
+}
+
+model ExecutionEvent {
+  id            String                  @id @default(cuid())
+  competitionId String
+  competition   Competition             @relation(fields: [competitionId], references: [id], onDelete: Cascade)
+  participantId String?
+  participant   CompetitionParticipant? @relation(fields: [participantId], references: [id], onDelete: SetNull)
+  type          String                  // competition.created, agent.started, tests.completed, ...
+  phase         String?
+  message       String
+  metadataJson  String                  @default("{}")
+  createdAt     DateTime                @default(now())
+
+  @@index([competitionId, createdAt])
+}
+
+model ExecutionArtifact {
+  id            String                 @id @default(cuid())
+  participantId String
+  participant   CompetitionParticipant @relation(fields: [participantId], references: [id], onDelete: Cascade)
+  kind          String                 // PATCH | LOG | REPORT | TRANSCRIPT
+  name          String
+  content       String
+  createdAt     DateTime               @default(now())
+
+  @@index([participantId])
+}
+
+model TestResult {
+  id            String                 @id @default(cuid())
+  participantId String
+  participant   CompetitionParticipant @relation(fields: [participantId], references: [id], onDelete: Cascade)
+  testName      String
+  suite         String
+  kind          String                 @default("VISIBLE") // VISIBLE|HIDDEN|REGRESSION
+  status        String                 // PASS|FAIL|ERROR|SKIPPED
+  durationMs    Int?
+  output        String?
+  createdAt     DateTime               @default(now())
+
+  @@index([participantId])
+}
+
+model EvaluationResult {
+  id            String                 @id @default(cuid())
+  participantId String                 @unique
+  participant   CompetitionParticipant @relation(fields: [participantId], references: [id], onDelete: Cascade)
+  totalScore    Float
+  correctness   Float
+  regression    Float
+  quality       Float
+  efficiency    Float?
+  reliability   Float
+  passed        Boolean                @default(false) // all visible+hidden functional tests pass
+  breakdownJson String                 @default("{}")
+  scoringVersion String                @default("scoring-v1")
+  createdAt     DateTime               @default(now())
+
+  @@index([createdAt])
+}
+
+model LeaderboardSnapshot {
+  id          String   @id @default(cuid())
+  agentId     String
+  rank        Int
+  period      String   @default("ALL") // ALL | 30D | 90D
+  metricsJson String   @default("{}")
+  computedAt  DateTime @default(now())
+
+  @@index([period, computedAt])
+}
+
+// ---------------------------------------------------------------------------
+// API keys & audit
+// ---------------------------------------------------------------------------
+
+model ApiKey {
+  id         String    @id @default(cuid())
+  userId     String
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name       String
+  keyHash    String    @unique
+  prefix     String
+  lastUsedAt DateTime?
+  expiresAt  DateTime?
+  revokedAt  DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@index([userId])
+}
+
+model AuditLog {
+  id           String   @id @default(cuid())
+  userId       String?
+  user         User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  action       String
+  entityType   String?
+  entityId     String?
+  metadataJson String   @default("{}")
+  ip           String?
+  createdAt    DateTime @default(now())
+
+  @@index([userId, createdAt])
+}
