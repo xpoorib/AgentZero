@@ -121,7 +121,8 @@ npm run dev                  # http://localhost:3000`}</pre>
           <li>Provider &amp; GitHub credentials: AES-256-GCM encrypted at rest (<code>AGENTZERO_ENCRYPTION_KEY</code>), never serialized to clients.</li>
           <li>Sandbox: no network (Docker), CPU/memory/pid caps, scrubbed environment, path-traversal-guarded writes, isolated temp workspaces, automatic cleanup.</li>
           <li>All inputs validated with zod; ownership checks on every owner-scoped resource; auth endpoints rate-limited; audit log records security-relevant actions; GitHub webhooks HMAC-verified.</li>
-          <li>Known limits: the local runner is process isolation only (use Docker mode in production); rate limiting is in-memory per instance; see SECURITY.md in the repo.</li>
+          <li>SSRF guard: agent endpoints are fetched only after private/loopback/metadata targets are blocked (redirect hops re-validated); set <code>ALLOW_PRIVATE_AGENT_ENDPOINTS=true</code> only for trusted local LLM servers.</li>
+          <li>CLI agents (arbitrary shell) run only under the Docker runner; the local runner refuses them. The local runner is process isolation only — a release blocker for public multi-tenant deployments; see SECURITY.md in the repo.</li>
         </ul>
       </Section>
     </div>

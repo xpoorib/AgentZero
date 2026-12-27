@@ -90,3 +90,30 @@ describe("leaderboard statistics", () => {
     expect(oneRun).toBeLessThan(100);
   });
 });
+
+describe("scoring edge cases (audit §3)", () => {
+  it("all functional tests failing scores 0 correctness but keeps other components honest", () => {
+    const s = computeScore({
+      tests: [t("a", "VISIBLE", "FAIL"), t("b", "HIDDEN", "FAIL"), t("r", "REGRESSION", "PASS")],
+      qualityChecks: qualityPass,
+      durationMs: 5_000,
+      timeLimitSec: 300,
+      timedOut: false,
+      infraError: false,
+    })!;
+    expect(s.correctness).toBe(0);
+    expect(s.passed).toBe(false);
+    expect(s.efficiency).toBe(9.83); // (1 - 5s/300s) * 10
+    expect(s.total).toBe(49.83); // 0 + 20 + 15 + 9.83 + 5
+  });
+  it("missing functional results cannot pass and scores 0 correctness (not full marks)", () => {
+    const s = computeScore({ tests: [], qualityChecks: [], durationMs: null, timeLimitSec: 300, timedOut: false, infraError: false })!;
+    expect(s.correctness).toBe(0);
+    expect(s.passed).toBe(false);
+    expect(s.functional.total).toBe(0);
+  });
+  it("negative/zero duration never inflates efficiency beyond 10", () => {
+    const s = computeScore({ tests: [t("a", "VISIBLE", "PASS")], qualityChecks: qualityPass, durationMs: 0, timeLimitSec: 300, timedOut: false, infraError: false })!;
+    expect(s.efficiency).toBeLessThanOrEqual(10);
+  });
+});

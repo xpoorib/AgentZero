@@ -40,5 +40,8 @@ jobs:
         run: npm test
       - name: Production build
         run: npm run build
-      - name: Dependency audit (fail on high/critical)
+      # Report-only: remaining highs are build/generate-time (postcss via
+      # Next, prisma tooling) tracked via Dependabot; runtime advisories
+      # (e.g. zod) must be fixed in-place. See SECURITY.md.
+      - name: Dependency audit (report)
         run: npm audit --omit=dev --audit-level=high || true

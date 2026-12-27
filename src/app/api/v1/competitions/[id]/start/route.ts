@@ -9,8 +9,9 @@ export async function POST(_req: Request, { params }: { params: Promise<{ id: st
     const comp = await prisma.competition.findUnique({ where: { id } });
     if (!comp) throw new ApiError(404, "Competition not found");
     assertCanAccessOwned(user, comp.createdById);
-    if (comp.status !== "DRAFT") throw new ApiError(409, `Competition must be DRAFT to start (currently ${comp.status})`, "INVALID_STATE");
-    await prisma.competition.update({ where: { id }, data: { status: "QUEUED" } });
+    // Atomic claim DRAFT → QUEUED: concurrent duplicate starts cannot both win.
+    const claim = await prisma.competition.updateMany({ where: { id, status: "DRAFT" }, data: { status: "QUEUED" } });
+    if (claim.count === 0) throw new ApiError(409, `Competition is not DRAFT (currently ${comp.status}) — it may already be queued or running`, "INVALID_STATE");
     await audit(user.id, "competition.start", "Competition", id, {}, clientIp(_req));
     // Kick the in-process worker without blocking the response.
     setTimeout(() => { void processQueue(); }, 10);

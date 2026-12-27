@@ -119,9 +119,14 @@ export async function processCompetition(competitionId: string): Promise<void> {
   if (competition.status !== "QUEUED") return;
 
   const runner: RunnerMode = await resolveRunnerMode();
-  await prisma.competition.update({ where: { id: competitionId }, data: { runnerMode: runner } });
+  // Atomic claim QUEUED → PREPARING prevents duplicate execution if the
+  // queue processor is invoked twice concurrently.
+  const claim = await prisma.competition.updateMany({
+    where: { id: competitionId, status: "QUEUED" },
+    data: { status: "PREPARING", runnerMode: runner, startedAt: competition.startedAt ?? new Date() },
+  });
+  if (claim.count === 0) return;
   await emitEvent(competitionId, null, "competition.created", "PREPARING", `Competition started on the ${runner} runner.`, { runner });
-  await setCompetitionStatus(competitionId, "PREPARING");
 
   const version = competition.benchmarkVersion;
   const templateDir = resolveTemplateDir(version.repoPath);
@@ -132,7 +137,20 @@ export async function processCompetition(competitionId: string): Promise<void> {
   await setCompetitionStatus(competitionId, "RUNNING");
 
   for (const participant of competition.participants) {
+    // Honour cancellation between participants: never start new work for a
+    // cancelled competition, and mark not-yet-started participants CANCELLED.
+    const current = await prisma.competition.findUnique({ where: { id: competitionId }, select: { status: true } });
+    if (!current || current.status === "CANCELLED" || current.status === "FAILED") {
+      await prisma.competitionParticipant.updateMany({
+        where: { competitionId, status: "PENDING" },
+        data: { status: "CANCELLED", finishedAt: new Date() },
+      }).catch(() => undefined);
+      break;
+    }
     const pid = participant.id;
+    const agentJob = await prisma.executionJob.create({
+      data: { competitionId, participantId: pid, type: "AGENT_RUN", status: "RUNNING", attempts: 1, lockedAt: new Date() },
+    });
     const startedAt = new Date();
     await prisma.competitionParticipant.update({ where: { id: pid }, data: { status: "RUNNING", startedAt } });
     await emitEvent(competitionId, pid, "agent.started", "RUNNING", `${participant.agent.name} started.`, { agentId: participant.agentId });
@@ -199,6 +217,7 @@ export async function processCompetition(competitionId: string): Promise<void> {
           where: { id: pid },
           data: { status: "FAILED", failureKind: "AGENT_ERROR", failureReason: runResult.summary, finishedAt: new Date() },
         });
+        await prisma.executionJob.update({ where: { id: agentJob.id }, data: { status: "FAILED", error: runResult.summary.slice(0, 1000) } }).catch(() => undefined);
         await emitEvent(competitionId, pid, "agent.failed", "RUNNING", runResult.summary, { outcome: "ERROR" });
         continue;
       }
@@ -273,11 +292,13 @@ export async function processCompetition(competitionId: string): Promise<void> {
           finishedAt: new Date(),
         },
       });
+      await prisma.executionJob.update({ where: { id: agentJob.id }, data: { status: "COMPLETED" } }).catch(() => undefined);
       await emitEvent(competitionId, pid, "evaluation.completed", "EVALUATING", score ? `Evaluation complete. Total score ${score.total}/100 (${score.passed ? "all functional tests pass" : "functional tests incomplete"}).` : "Evaluation produced no score.", { score: score?.total ?? null });
     } catch (err: any) {
-      anyInfraFailure = true;
       const message = String(err?.message || err).slice(0, 2000);
-      const isInfra = /docker|template directory|ENOENT|ENOSPC|EACCES.*workspace|runner/i.test(message) && !/git apply|corrupt patch|patch does not apply/i.test(message);
+      const isInfra = /docker|template directory|ENOENT|ENOSPC|EACCES.*workspace/i.test(message)
+        && !/git apply|corrupt patch|patch does not apply|require the Docker runner|Blocked outbound|credential|not configured|no .* configured|parseable|symlink/i.test(message);
+      if (isInfra) anyInfraFailure = true;
       await prisma.competitionParticipant
         .update({
           where: { id: pid },
@@ -289,6 +310,7 @@ export async function processCompetition(competitionId: string): Promise<void> {
           },
         })
         .catch(() => undefined);
+      await prisma.executionJob.update({ where: { id: agentJob.id }, data: { status: "FAILED", error: message.slice(0, 1000) } }).catch(() => undefined);
       await emitEvent(competitionId, pid, "agent.failed", isInfra ? "INFRA_ERROR" : "RUNNING", message, { infra: isInfra }).catch(() => undefined);
     } finally {
       if (workspace) await destroyWorkspace(workspace).catch(() => undefined);

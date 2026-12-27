@@ -3,6 +3,7 @@ import { encryptSecret } from "@/lib/crypto";
 import { getCurrentUser, requireUser, assertCanAccessOwned, ApiError } from "@/lib/auth";
 import { audit, clientIp, errorResponse, json } from "@/lib/http";
 import { parseBody, agentSchema } from "@/lib/validation";
+import { outboundUrlError } from "@/lib/urlguard";
 
 export async function GET(_req: Request, { params }: { params: Promise<{ id: string }> }) {
   try {
@@ -23,6 +24,7 @@ export async function PATCH(req: Request, { params }: { params: Promise<{ id: st
     const agent = await prisma.agent.findUniqueOrThrow({ where: { id } }).catch(() => { throw new ApiError(404, "Agent not found"); });
     assertCanAccessOwned(user, agent.ownerId);
     const body = parseBody(agentSchema.partial(), await req.json().catch(() => ({})));
+    if (body.baseUrl) { const urlErr = await outboundUrlError(body.baseUrl); if (urlErr) throw new ApiError(422, urlErr, "UNSAFE_URL"); }
     const updated = await prisma.agent.update({
       where: { id },
       data: {

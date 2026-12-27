@@ -134,13 +134,26 @@ function buildPrompt(ctx: AgentContext): string {
 }
 
 async function fetchJson(url: string, init: RequestInit, timeoutMs: number): Promise<any> {
+  const { assertSafeOutboundUrl } = await import("./urlguard");
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await fetch(url, { ...init, signal: ctrl.signal });
-    const text = await res.text();
-    if (!res.ok) throw new Error(`Provider HTTP ${res.status}: ${text.slice(0, 300)}`);
-    return JSON.parse(text);
+    let current = url;
+    for (let hop = 0; hop <= 3; hop++) {
+      // SSRF guard: validate the initial URL and every redirect hop.
+      await assertSafeOutboundUrl(current);
+      const res = await fetch(current, { ...init, redirect: "manual", signal: ctrl.signal });
+      if (res.status >= 300 && res.status < 400) {
+        const loc = res.headers.get("location");
+        if (!loc) throw new Error(`Provider HTTP ${res.status} redirect without location`);
+        current = new URL(loc, current).toString();
+        continue;
+      }
+      const text = await res.text();
+      if (!res.ok) throw new Error(`Provider HTTP ${res.status}: ${text.slice(0, 300)}`);
+      return JSON.parse(text);
+    }
+    throw new Error("Provider redirected too many times");
   } finally {
     clearTimeout(timer);
   }
@@ -214,6 +227,11 @@ export const manualPatchAdapter: AgentAdapter = {
 
 export const cliAdapter: AgentAdapter = {
   async run(ctx) {
+    // Arbitrary shell commands must never execute on the host (local runner).
+    // They are only permitted inside the disposable Docker sandbox.
+    if (ctx.runner !== "docker") {
+      throw new Error("CLI agents require the Docker runner (RUNNER_MODE=docker). Refusing to execute an arbitrary shell command in the local workspace runner.");
+    }
     if (!ctx.agent.command?.trim()) throw new Error("CLI agent has no command configured.");
     await ctx.onProgress?.(`Running configured CLI agent command in the sandbox.`);
     const command = ctx.agent.command.replaceAll("{workspace}", ctx.workspace);

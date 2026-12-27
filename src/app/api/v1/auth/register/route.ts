@@ -2,13 +2,14 @@ import { cookies } from "next/headers";
 import { prisma } from "@/lib/db";
 import { hashPassword, signSession } from "@/lib/crypto";
 import { SESSION_COOKIE, ApiError } from "@/lib/auth";
-import { audit, assertRateLimit, clientIp, errorResponse, json } from "@/lib/http";
+import { audit, assertRateLimit, clientIp, errorResponse, json, rateLimitIdentity } from "@/lib/http";
 import { parseBody, registerSchema } from "@/lib/validation";
 
 export async function POST(req: Request) {
   try {
-    assertRateLimit(`register:${clientIp(req)}`, 10, 60_000);
+    assertRateLimit(`register:${rateLimitIdentity(req)}`, 10, 60_000);
     const body = parseBody(registerSchema, await req.json().catch(() => ({})));
+    assertRateLimit(`register-email:${body.email.toLowerCase()}`, 5, 60_000);
     const existing = await prisma.user.findUnique({ where: { email: body.email.toLowerCase() } });
     if (existing) throw new ApiError(409, "An account with this email already exists", "CONFLICT");
     const user = await prisma.user.create({

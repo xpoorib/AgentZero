@@ -12,7 +12,7 @@ function parseGithubUrl(url: string): { owner: string; name: string } | null {
 async function verifyRepo(owner: string, name: string) {
   // Best-effort metadata when a token is configured; never blocks manual entry.
   try {
-    const res = await fetch(`https://api.github.com/repos/${owner}/${name}`, { headers: { accept: "application/vnd.github+json", ...(process.env.GITHUB_TOKEN ? { authorization: `Bearer ${process.env.GITHUB_TOKEN}` } : {}) }, signal: AbortSignal.timeout(5000) });
+    const res = await fetch(`https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`, { headers: { accept: "application/vnd.github+json", ...(process.env.GITHUB_TOKEN ? { authorization: `Bearer ${process.env.GITHUB_TOKEN}` } : {}) }, signal: AbortSignal.timeout(5000) });
     if (!res.ok) return null;
     return await res.json();
   } catch { return null; }
@@ -25,7 +25,7 @@ export async function GET(req: Request) {
     const where = user.role === "ADMIN" ? {} : { ownerId: user.id };
     const [total, rows] = await prisma.$transaction([
       prisma.repository.count({ where }),
-      prisma.repository.findMany({ where, orderBy: { createdAt: "desc" }, skip, take: pageSize, include: { connections: { where: { userId: user.id } } } }),
+      prisma.repository.findMany({ where, orderBy: { createdAt: "desc" }, skip, take: pageSize, include: { connections: { where: { userId: user.id }, select: { id: true, userId: true, repositoryId: true, selectedBranch: true, status: true, createdAt: true, updatedAt: true } } } }),
     ]);
     return json({ repositories: rows, pagination: paginationMeta(total, page, pageSize) });
   } catch (e) { return errorResponse(e); }

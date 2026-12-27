@@ -81,7 +81,7 @@ export default function RepositoriesPage() {
 
           <div className="mt-6 border-t border-border pt-4">
             <h3 className="mb-2 flex items-center gap-2 text-sm font-semibold"><Github size={15} /> GitHub account</h3>
-            <p className="mb-2 text-xs text-muted">Requires server-side GITHUB_CLIENT_ID/SECRET and a one-time OAuth sign-in from the login page. Least-privilege scope: repo read + user profile.</p>
+            <p className="mb-2 text-xs text-muted">Requires server-side GITHUB_CLIENT_ID/SECRET and a one-time OAuth sign-in from the login page. OAuth scope: repo + read:user (GitHub repo scope covers private-repo metadata; tokens stay encrypted server-side).</p>
             <a href="/api/auth/github" className="mb-2 inline-block rounded-lg border border-border bg-panel2 px-3 py-1.5 text-sm hover:border-accent/60">Connect with GitHub OAuth</a>
             <button onClick={loadGithub} className="ml-2 rounded-lg border border-border bg-panel2 px-3 py-1.5 text-sm hover:border-accent/60">List my GitHub repos</button>
             {githubError && <p className="mt-2 text-xs text-amber-300">{githubError}</p>}

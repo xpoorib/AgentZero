@@ -1,4 +1,6 @@
 import { prisma } from "@/lib/db";
+import { getCurrentUser } from "@/lib/auth";
+import { isOwnerOrAdmin, redactParticipant } from "@/lib/redact";
 import { errorResponse, json } from "@/lib/http";
 export async function GET(_req: Request, { params }: { params: Promise<{ id: string }> }) {
   try {
@@ -14,6 +16,8 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
       },
     });
     if (!participant) return json({ error: { code: "NOT_FOUND", message: "Result not found" } }, 404);
-    return json({ result: participant });
+    const user = await getCurrentUser();
+    const privileged = isOwnerOrAdmin(user, participant.competition.createdById);
+    return json({ result: privileged ? participant : redactParticipant(participant) });
   } catch (e) { return errorResponse(e); }
 }

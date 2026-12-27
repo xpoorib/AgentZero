@@ -30,8 +30,9 @@ export async function POST(req: Request) {
     const version = await prisma.benchmarkVersion.findUnique({ where: { id: body.benchmarkVersionId }, include: { benchmark: true } });
     if (!version) throw new ApiError(404, "Benchmark version not found");
     if (version.benchmark.visibility === "PRIVATE" && version.benchmark.ownerId !== user.id && user.role !== "ADMIN") throw new ApiError(403, "Benchmark is private");
+    if (new Set(body.agentIds).size !== body.agentIds.length) throw new ApiError(422, "Duplicate agents selected — each agent can participate only once per competition", "DUPLICATE_AGENTS");
     const agents = await prisma.agent.findMany({ where: { id: { in: body.agentIds } } });
-    if (agents.length !== body.agentIds.length) throw new ApiError(422, "One or more agents do not exist");
+    if (agents.length !== body.agentIds.length) throw new ApiError(422, "One or more agents do not exist or are not available to you");
     for (const a of agents) if (a.ownerId) assertCanAccessOwned(user, a.ownerId);
     let repositoryId: string | null = null;
     if (body.repositoryId) {
@@ -47,7 +48,7 @@ export async function POST(req: Request) {
         repositoryId, source: user.role === "ADMIN" && !anyDemo ? "OFFICIAL" : anyDemo ? "DEMONSTRATION" : "COMMUNITY",
         participants: { create: body.agentIds.map((agentId) => ({ agentId })) },
       },
-      include: { participants: { include: { agent: true } } },
+      include: { participants: { include: { agent: { select: { id: true, name: true, kind: true, provider: true, model: true, isDemo: true } } } } },
     });
     await emitEvent(competition.id, null, "competition.created", "DRAFT", `Competition "${body.name}" created with ${body.agentIds.length} participant(s).`, {});
     await audit(user.id, "competition.create", "Competition", competition.id, { agents: body.agentIds.length }, clientIp(req));

@@ -2,15 +2,22 @@ import { cookies } from "next/headers";
 import { prisma } from "@/lib/db";
 import { signSession, verifyPassword } from "@/lib/crypto";
 import { SESSION_COOKIE, ApiError } from "@/lib/auth";
-import { audit, assertRateLimit, clientIp, errorResponse, json } from "@/lib/http";
+import { audit, assertRateLimit, clientIp, errorResponse, json, rateLimitIdentity } from "@/lib/http";
+import { hashPassword } from "@/lib/crypto";
+
+// Dummy hash so unknown-email logins cost the same scrypt time as real ones
+// (prevents account enumeration via response timing).
+const DUMMY_HASH = hashPassword("timing-equalisation-dummy-not-a-real-password");
 import { parseBody, loginSchema } from "@/lib/validation";
 
 export async function POST(req: Request) {
   try {
-    assertRateLimit(`login:${clientIp(req)}`, 20, 60_000);
+    assertRateLimit(`login:${rateLimitIdentity(req)}`, 20, 60_000);
     const body = parseBody(loginSchema, await req.json().catch(() => ({})));
+    assertRateLimit(`login-email:${body.email.toLowerCase()}`, 10, 60_000);
     const user = await prisma.user.findUnique({ where: { email: body.email.toLowerCase() } });
-    if (!user || user.deletedAt || !verifyPassword(body.password, user.passwordHash)) {
+    const passwordOk = verifyPassword(body.password, user && !user.deletedAt ? user.passwordHash : DUMMY_HASH);
+    if (!user || user.deletedAt || !passwordOk) {
       throw new ApiError(401, "Invalid email or password", "INVALID_CREDENTIALS");
     }
     const jar = await cookies();

@@ -51,12 +51,38 @@ export async function dockerAvailable(): Promise<boolean> {
   }
 }
 
+let warnedLocal = false;
 export async function resolveRunnerMode(): Promise<RunnerMode> {
   const requested = (process.env.RUNNER_MODE || "auto").toLowerCase();
   if (requested === "docker") return "docker";
-  if (requested === "local") return "local";
   if (requested === "mock") return "mock";
-  return (await dockerAvailable()) ? "docker" : "local";
+  if (requested === "local") {
+    warnLocalOnce("RUNNER_MODE=local");
+    return "local";
+  }
+  const mode = (await dockerAvailable()) ? "docker" : "local";
+  if (mode === "local") warnLocalOnce("RUNNER_MODE=auto and no Docker daemon reachable");
+  return mode;
+}
+
+function warnLocalOnce(reason: string) {
+  if (warnedLocal) return;
+  warnedLocal = true;
+  console.warn(`[agentzero] WARNING: using the LOCAL workspace runner (${reason}). Local mode is process isolation only — untrusted agent/test code executes with the app user's privileges. Use RUNNER_MODE=docker for any deployment running untrusted benchmarks/agents.`);
+}
+
+/** Sandbox image is operator-controlled only (never benchmark/DB-controlled). */
+export function sandboxImage(): string {
+  return process.env.AGENTZERO_SANDBOX_IMAGE || "node:22-alpine";
+}
+
+function clampLimits(limits?: { cpu?: number; memoryMb?: number }) {
+  const cpuRaw = limits?.cpu ?? 1;
+  const memRaw = limits?.memoryMb ?? 512;
+  return {
+    cpu: Math.min(4, Math.max(0.1, Number.isFinite(cpuRaw) ? cpuRaw : 1)),
+    memoryMb: Math.min(4096, Math.max(64, Math.round(Number.isFinite(memRaw) ? memRaw : 512))),
+  };
 }
 
 export interface CommandResult {
@@ -83,24 +109,35 @@ export function sandboxEnv(workspace: string): NodeJS.ProcessEnv {
   };
 }
 
+/** Note: `limits.image` is accepted for type compatibility but IGNORED — the sandbox image comes only from AGENTZERO_SANDBOX_IMAGE. */
 export async function runCommand(
   argv: string[],
   opts: { cwd: string; timeoutMs: number; runner: RunnerMode; limits?: { cpu?: number; memoryMb?: number; image?: string } }
 ): Promise<CommandResult> {
   const started = Date.now();
   if (opts.runner === "docker") {
-    const limits = opts.limits ?? {};
+    const { cpu, memoryMb } = clampLimits(opts.limits);
     const dockerArgs = [
       "run", "--rm", "--network", "none",
-      "--cpus", String(limits.cpu ?? 1),
-      "--memory", `${limits.memoryMb ?? 512}m`,
+      "--cpus", String(cpu),
+      "--memory", `${memoryMb}m`,
       "--pids-limit", "128",
+      "--cap-drop=ALL",
+      "--security-opt=no-new-privileges:true",
+      "--read-only",
+      "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
       "-v", `${opts.cwd}:/workspace:rw`,
       "-w", "/workspace",
-      limits.image ?? "node:22-alpine",
+      sandboxImage(),
       ...argv,
     ];
     return runProcess("docker", dockerArgs, { cwd: opts.cwd, timeoutMs: opts.timeoutMs, env: process.env });
+  }
+  if (opts.limits?.cpu) {
+    // Best-effort CPU-time ulimit for local test processes (POSIX sh builtin).
+    // NOTE: no effective memory cap exists for the local runner — see SECURITY.md.
+    const cpuSec = Math.max(1, Math.ceil(opts.limits.cpu));
+    return runProcess("sh", ["-c", `ulimit -t ${cpuSec} 2>/dev/null; exec "$@"`, "sh", ...argv], { cwd: opts.cwd, timeoutMs: opts.timeoutMs, env: sandboxEnv(opts.cwd) });
   }
   return runProcess(argv[0], argv.slice(1), { cwd: opts.cwd, timeoutMs: opts.timeoutMs, env: sandboxEnv(opts.cwd) });
 }
@@ -219,7 +256,16 @@ export async function createWorkspace(templateDir: string, seed: string): Promis
     const src = path.join(templateDir, rel);
     try {
       await fs.access(src);
-      await fs.cp(src, path.join(workspace, rel), { recursive: true, filter: (s) => !s.includes("node_modules") && !s.includes(".git") });
+      // Exclude symlinks entirely: a symlinked template entry must never
+      // smuggle host paths into a participant workspace.
+      const { lstatSync } = await import("node:fs");
+      await fs.cp(src, path.join(workspace, rel), {
+        recursive: true,
+        filter: (s) => {
+          if (s.includes("node_modules") || s.includes(".git")) return false;
+          try { return !lstatSync(s).isSymbolicLink(); } catch { return false; }
+        },
+      });
     } catch {
       /* optional paths */
     }
@@ -247,11 +293,21 @@ export async function writeWorkspaceFile(workspace: string, relPath: string, con
     throw new Error(`Agent attempted to write outside its workspace: ${relPath}`);
   }
   await fs.mkdir(path.dirname(resolved), { recursive: true });
+  // Symlink-aware check: a symlinked intermediate directory must not smuggle
+  // the write outside the workspace.
+  const realRoot = await fs.realpath(workspace);
+  const realParent = await fs.realpath(path.dirname(resolved));
+  if (realParent !== realRoot && !realParent.startsWith(realRoot + path.sep)) {
+    throw new Error(`Agent attempted to write outside its workspace via symlink: ${relPath}`);
+  }
   await fs.writeFile(resolved, content, "utf8");
 }
 
 /** Apply a unified diff with `git apply` inside the workspace (init on demand). */
 export async function applyUnifiedPatch(workspace: string, patchText: string): Promise<void> {
+  if (/^new file mode 120000$/m.test(patchText) || /^old mode 120000$/m.test(patchText)) {
+    throw new Error("Patch attempts to create a symlink — refused");
+  }
   const patchFile = path.join(workspace, ".agentzero.patch");
   await fs.writeFile(patchFile, patchText, "utf8");
   try {
@@ -322,8 +378,9 @@ export async function runTestFile(
   for (const line of tap.split(/\r?\n/)) {
     const ok = line.match(okRe);
     const notOk = line.match(notOkRe);
-    if (ok) results.push({ name: `${suite}: ${ok[1].trim()}`, suite, kind, status: "PASS", durationMs: null, output: "" });
-    else if (notOk) results.push({ name: `${suite}: ${notOk[1].trim()}`, suite, kind, status: "FAIL", durationMs: null, output: cap(tap).slice(-4000) });
+    const clean = (raw: string) => raw.trim().replace(new RegExp(`^${suite}:\\s*`), "");
+    if (ok) results.push({ name: `${suite}: ${clean(ok[1])}`, suite, kind, status: "PASS", durationMs: null, output: "" });
+    else if (notOk) results.push({ name: `${suite}: ${clean(notOk[1])}`, suite, kind, status: "FAIL", durationMs: null, output: cap(tap).slice(-4000) });
   }
   if (results.length === 0) {
     // The test file itself crashed (import error, syntax error) — one ERROR row.

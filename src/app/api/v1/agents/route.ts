@@ -1,8 +1,9 @@
 import { prisma } from "@/lib/db";
 import { encryptSecret } from "@/lib/crypto";
-import { getCurrentUser, requireUser, assertCanAccessOwned } from "@/lib/auth";
+import { getCurrentUser, requireUser, assertCanAccessOwned, ApiError } from "@/lib/auth";
 import { audit, clientIp, errorResponse, json, paginationMeta, parsePagination } from "@/lib/http";
 import { parseBody, agentSchema } from "@/lib/validation";
+import { outboundUrlError } from "@/lib/urlguard";
 
 const DEMO_KINDS = ["REFERENCE_DEMO", "NOOP_DEMO"];
 
@@ -39,6 +40,8 @@ export async function POST(req: Request) {
   try {
     const user = await getCurrentUser(); requireUser(user);
     const body = parseBody(agentSchema, await req.json().catch(() => ({})));
+    const urlErr = await outboundUrlError(body.baseUrl || (body as any).endpointUrl || null);
+    if (urlErr) throw new ApiError(422, urlErr, "UNSAFE_URL");
     const isDemo = DEMO_KINDS.includes(body.kind);
     const agent = await prisma.agent.create({
       data: {

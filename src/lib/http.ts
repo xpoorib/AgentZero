@@ -25,7 +25,24 @@ export async function audit(userId: string | null, action: string, entityType?: 
 }
 
 export function clientIp(req: Request): string | null {
-  return req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || req.headers.get("x-real-ip");
+  // X-Forwarded-For is attacker-controlled unless a trusted reverse proxy
+  // strips/sets it. Only honour forwarding headers when the operator has
+  // explicitly deployed behind a trusted proxy (TRUST_PROXY=true); otherwise
+  // rate-limit keys fall back to a UA-based bucket (see auth routes).
+  if (process.env.TRUST_PROXY === "true") {
+    return req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || req.headers.get("x-real-ip") || null;
+  }
+  return null;
+}
+
+/** Stable rate-limit identity: trusted IP when available, else UA hash. */
+export function rateLimitIdentity(req: Request): string {
+  const ip = clientIp(req);
+  if (ip) return ip;
+  const ua = req.headers.get("user-agent") || "unknown";
+  let h = 0;
+  for (let i = 0; i < ua.length; i++) h = (h * 31 + ua.charCodeAt(i)) | 0;
+  return `ua:${(h >>> 0).toString(36)}`;
 }
 
 // Simple in-memory rate limiter (single-instance). For multi-instance prod,

@@ -7,7 +7,11 @@ import { audit } from "@/lib/http";
 export async function GET(req: Request) {
   const url = new URL(req.url);
   const code = url.searchParams.get("code");
-  const base = process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000";
+  const base = process.env.NEXT_PUBLIC_APP_URL || url.origin;
+  // Verify anti-CSRF state cookie set by /api/auth/github.
+  const cookieState = (req.headers.get("cookie") || "").match(/(?:^|;\s*)az_gh_state=([^;]+)/)?.[1];
+  const stateOk = cookieState && url.searchParams.get("state") === decodeURIComponent(cookieState);
+  if (!stateOk) return NextResponse.redirect(`${base}/login?error=github-state`);
   if (!process.env.GITHUB_CLIENT_ID || !process.env.GITHUB_CLIENT_SECRET) {
     return NextResponse.redirect(`${base}/dashboard/repositories?github=not-configured`);
   }
@@ -32,6 +36,7 @@ export async function GET(req: Request) {
     }
     await audit(user.id, "auth.github", "User", user.id, { login: me.login });
     const res = NextResponse.redirect(`${base}/dashboard/repositories?github=connected`);
+    res.cookies.delete("az_gh_state");
     res.cookies.set(SESSION_COOKIE, signSession({ sub: user.id, email: user.email, role: user.role }), { httpOnly: true, sameSite: "lax", secure: process.env.NODE_ENV === "production", path: "/", maxAge: 7 * 24 * 3600 });
     return res;
   } catch (e) {

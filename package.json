@@ -1,8 +1,8 @@
 {
   "name": "agentzero",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
-  "description": "AgentZero — open-source AI coding agent benchmarking platform. Prove what AI can actually build.",
+  "description": "AgentZero \u2014 open-source AI coding agent benchmarking platform. Prove what AI can actually build.",
   "license": "MIT",
   "scripts": {
     "dev": "next dev",
@@ -19,7 +19,8 @@
     "db:seed": "tsx scripts/seed.ts",
     "db:studio": "prisma studio",
     "db:bootstrap": "node scripts/bootstrap-db.mjs",
-    "benchmark:calculator": "node scripts/run-calculator-manual.mjs"
+    "benchmark:calculator": "node scripts/run-calculator-manual.mjs",
+    "postinstall": "prisma generate"
   },
   "dependencies": {
     "@libsql/client": "^0.18.0",
@@ -32,7 +33,7 @@
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "recharts": "^2.15.0",
-    "zod": "^3.24.0"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@eslint/eslintrc": "^3.3.7",
